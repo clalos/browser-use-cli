@@ -53,11 +53,12 @@ jobs:
           esac
           { echo "upstream=$UPSTREAM"; echo "bump=$BUMP"; } | tee -a "$GITHUB_OUTPUT"
 
-      - name: Bump pkgver to upstream
+      # Also moves the bundled sdists to the versions upstream pins, so a
+      # release that only changes those pins needs no manual PKGBUILD edit.
+      - name: Bump pkgver and bundled dependencies to upstream
         if: steps.check.outputs.bump == 'true'
         run: |
-          sed -i "s/^pkgver=.*/pkgver=${{ steps.check.outputs.upstream }}/" PKGBUILD
-          sed -i 's/^pkgrel=.*/pkgrel=1/' PKGBUILD
+          sudo -u builder -H python ci/sync-pins.py "${{ steps.check.outputs.upstream }}"
           sudo -u builder -H updpkgsums
 
       - name: Build dependencies that are only in the AUR
@@ -88,6 +89,13 @@ jobs:
         run: |
           pacman -U --noconfirm browser-use-cli-*.pkg.tar.zst
           browser-use --help
+          # --doctor exits 1 here (the container has no browser and no cloud
+          # key), so check its report instead: it must import the bundled
+          # distributions and name the version that was just built.
+          PKGVER=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
+          DOCTOR=$(browser-use --doctor) || true
+          echo "$DOCTOR"
+          echo "$DOCTOR" | grep -qF "browser-use $PKGVER (browser-harness "
 
       - name: Upload PKGBUILD and .SRCINFO
         # .SRCINFO is a hidden file and upload-artifact skips those by default;

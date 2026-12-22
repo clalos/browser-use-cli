@@ -33,9 +33,15 @@ The Python dependencies that are packaged in neither the official Arch repos nor
 
 ## Updates
 
-A [GitHub Actions workflow](.github/workflows/update-aur.yml) checks weekly for new upstream releases on PyPI and automatically syncs the PKGBUILD and pushes to AUR.
+A [GitHub Actions workflow](.github/workflows/update-aur.yml) checks weekly for new upstream releases on PyPI and automatically syncs the PKGBUILD and pushes to AUR. A release is only picked up once it has been on PyPI for 7 days (`ci/pick-version.py`), so that a malicious one has time to be noticed and pulled. A manual run can change that with the `min_age_days` input.
 
-Before anything is pushed, the workflow builds the package in an Arch Linux container, checks that every Python dependency declared by the built package is either bundled or listed in the PKGBUILD (`ci/check-deps.py`), and runs the installed CLI. The same checks run on every push and pull request. A build fails when upstream adds a dependency or bumps the pin of a bundled one, so those changes need a manual PKGBUILD update.
+The workflow has three jobs:
+
+1. `prepare` updates the version, the bundled dependency versions (`ci/sync-pins.py`) and the checksums, regenerates `.SRCINFO`, and records the hashes of both files. It runs no third-party code.
+2. `build` builds the package in an Arch Linux container, checks that every Python dependency declared by the built package is either bundled or listed in the PKGBUILD (`ci/check-deps.py`), and runs the installed CLI. It has no access to secrets, and nothing it produces is published.
+3. `deploy` checks the files against the hashes from `prepare`, then pushes them to this repository and to the AUR.
+
+`prepare` and `build` also run on every push and pull request. The workflow fails when upstream adds a dependency or stops pinning a bundled one, so those changes need a manual PKGBUILD update.
 
 ## Contributing
 

@@ -12,25 +12,38 @@ on:
         description: 'Force AUR deploy even if versions match'
         type: boolean
         default: false
+      min_age_days:
+        description: 'Only bump to upstream releases at least this many days old'
+        type: string
+        default: '7'
 
 permissions:
-  contents: write
+  contents: read
 
+# Trust boundaries: `prepare` decides what gets deployed and runs no third-party
+# code; `build` runs third-party code (upstream sdists, AUR packages) and hands
+# nothing on; `deploy` holds the secrets and only accepts the files that
+# `prepare` hashed.
 jobs:
-  build:
+  prepare:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     outputs:
       bump: ${{ steps.check.outputs.bump }}
+      pkgver: ${{ steps.result.outputs.pkgver }}
+      pkgrel: ${{ steps.result.outputs.pkgrel }}
+      pkgbuild_sha256: ${{ steps.result.outputs.pkgbuild_sha256 }}
+      srcinfo_sha256: ${{ steps.result.outputs.srcinfo_sha256 }}
     steps:
-      - name: Install build tools
+      - name: Install packaging tools
         run: |
           pacman -Syu --noconfirm --needed git pacman-contrib python-packaging
           useradd -m builder
-          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Hand workspace to build user
         run: chown -R builder:builder .
@@ -39,13 +52,18 @@ jobs:
       # only validate the checked-in PKGBUILD.
       - name: Check upstream version
         id: check
+        env:
+          MIN_AGE_DAYS: ${{ inputs.min_age_days || '7' }}
         run: |
           BUMP=false
+          UPSTREAM=
           case "$GITHUB_EVENT_NAME" in
             schedule|workflow_dispatch)
-              UPSTREAM=$(curl -fsS --retry 5 --retry-all-errors --retry-delay 5 https://pypi.org/pypi/browser-use/json | python -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])')
+              UPSTREAM=$(sudo -u builder -H python ci/pick-version.py --min-age-days "$MIN_AGE_DAYS")
               CURRENT=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
-              if [ "$UPSTREAM" != "$CURRENT" ]; then
+              # Strictly newer only: the cooldown can pick a release older than
+              # the packaged one, and that must not become a downgrade.
+              if [ "$(vercmp "$UPSTREAM" "$CURRENT")" -gt 0 ]; then
                 BUMP=true
               fi
               echo "current=$CURRENT"
@@ -57,9 +75,71 @@ jobs:
       # release that only changes those pins needs no manual PKGBUILD edit.
       - name: Bump pkgver and bundled dependencies to upstream
         if: steps.check.outputs.bump == 'true'
+        env:
+          UPSTREAM: ${{ steps.check.outputs.upstream }}
         run: |
-          sudo -u builder -H python ci/sync-pins.py "${{ steps.check.outputs.upstream }}"
+          sudo -u builder -H python ci/sync-pins.py "$UPSTREAM"
           sudo -u builder -H updpkgsums
+
+      - name: Generate .SRCINFO
+        run: sudo -u builder -H sh -c 'makepkg --printsrcinfo > .SRCINFO'
+
+      - name: Check .SRCINFO is up to date
+        if: steps.check.outputs.bump != 'true'
+        run: sudo -u builder -H git diff --exit-code -- .SRCINFO
+
+      - name: Validate version and record hashes
+        id: result
+        shell: bash
+        run: |
+          PKGVER=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
+          PKGREL=$(grep '^pkgrel=' PKGBUILD | cut -d= -f2)
+          [[ $PKGVER =~ ^[0-9][0-9A-Za-z.]*$ ]] || { echo '::error::unexpected pkgver in PKGBUILD'; exit 1; }
+          [[ $PKGREL =~ ^[0-9]+$ ]] || { echo '::error::unexpected pkgrel in PKGBUILD'; exit 1; }
+          PKGBUILD_SHA256=$(sha256sum PKGBUILD | cut -d' ' -f1)
+          SRCINFO_SHA256=$(sha256sum .SRCINFO | cut -d' ' -f1)
+          {
+            echo "pkgver=$PKGVER"
+            echo "pkgrel=$PKGREL"
+            echo "pkgbuild_sha256=$PKGBUILD_SHA256"
+            echo "srcinfo_sha256=$SRCINFO_SHA256"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Upload PKGBUILD and .SRCINFO
+        # .SRCINFO is a hidden file and upload-artifact skips those by default;
+        # without include-hidden-files the deploy job would find no .SRCINFO.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pkgbuild
+          include-hidden-files: true
+          if-no-files-found: error
+          path: |
+            PKGBUILD
+            .SRCINFO
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install build tools
+        run: |
+          pacman -Syu --noconfirm --needed git python-packaging
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download prepared PKGBUILD and .SRCINFO
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pkgbuild
+
+      - name: Hand workspace to build user
+        run: chown -R builder:builder .
 
       - name: Build dependencies that are only in the AUR
         run: |
@@ -74,13 +154,7 @@ jobs:
           done
 
       - name: Build package
-        run: |
-          sudo -u builder -H makepkg -sf --noconfirm
-          sudo -u builder -H makepkg --printsrcinfo > .SRCINFO
-
-      - name: Check .SRCINFO is up to date
-        if: steps.check.outputs.bump != 'true'
-        run: sudo -u builder -H git diff --exit-code -- .SRCINFO
+        run: sudo -u builder -H makepkg -sf --noconfirm
 
       - name: Check Python dependencies against PKGBUILD
         run: python ci/check-deps.py pkg/browser-use-cli
@@ -95,67 +169,74 @@ jobs:
           PKGVER=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
           DOCTOR=$(browser-use --doctor) || true
           echo "$DOCTOR"
-          echo "$DOCTOR" | grep -qF "browser-use $PKGVER (browser-harness "
+          echo "$DOCTOR" | grep -F "browser-use $PKGVER (browser-harness " > /dev/null
 
-      - name: Upload PKGBUILD and .SRCINFO
-        # .SRCINFO is a hidden file and upload-artifact skips those by default;
-        # without include-hidden-files the deploy job would commit a stale .SRCINFO.
-        uses: actions/upload-artifact@v7
-        with:
-          name: pkgbuild
-          include-hidden-files: true
-          if-no-files-found: error
-          path: |
-            PKGBUILD
-            .SRCINFO
-
+  # Never run makepkg or source the PKGBUILD here: this job can write to the
+  # repository and holds the AUR key.
   deploy:
-    needs: build
-    if: needs.build.outputs.bump == 'true' || inputs.force
+    needs: [prepare, build]
+    # Only from master: a manual run on another branch must not publish.
+    if: github.ref == 'refs/heads/master' && (needs.prepare.outputs.bump == 'true' || inputs.force)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download built PKGBUILD and .SRCINFO
-        uses: actions/download-artifact@v8
+      # Kept out of the checkout until verified: a tampered artifact could
+      # otherwise drop extra files into it, such as a git hook.
+      - name: Download prepared PKGBUILD and .SRCINFO
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pkgbuild
+          path: ${{ runner.temp }}/pkgbuild
 
-      - name: Verify artifact contents
+      - name: Verify files against the hashes from prepare
+        env:
+          PKGBUILD_SHA256: ${{ needs.prepare.outputs.pkgbuild_sha256 }}
+          SRCINFO_SHA256: ${{ needs.prepare.outputs.srcinfo_sha256 }}
         run: |
-          test -s PKGBUILD
-          test -s .SRCINFO
-          PKGVER=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
-          grep -q "^[[:space:]]*pkgver = $PKGVER\$" .SRCINFO || {
-            echo "::error::.SRCINFO does not match PKGBUILD (pkgver=$PKGVER); refusing to push"
-            exit 1
-          }
-
-      - name: Read package version
-        id: version
-        run: |
-          PKGVER=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
-          PKGREL=$(grep '^pkgrel=' PKGBUILD | cut -d= -f2)
-          { echo "pkgver=$PKGVER"; echo "full=$PKGVER-$PKGREL"; } | tee -a "$GITHUB_OUTPUT"
+          (cd "$RUNNER_TEMP/pkgbuild" && printf '%s  %s\n' "$PKGBUILD_SHA256" PKGBUILD "$SRCINFO_SHA256" .SRCINFO | sha256sum --strict -c -)
+          cp "$RUNNER_TEMP/pkgbuild/PKGBUILD" "$RUNNER_TEMP/pkgbuild/.SRCINFO" .
 
       - name: Commit and push to GitHub
+        env:
+          PKGVER: ${{ needs.prepare.outputs.pkgver }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add PKGBUILD .SRCINFO
-          git diff --cached --quiet || git commit -m "feat: update to ${{ steps.version.outputs.pkgver }}"
+          git diff --cached --quiet || git commit -m "feat: update to $PKGVER"
           git push
 
+      # The host key is pinned rather than fetched with ssh-keyscan, which
+      # would trust whatever answers.
+      - name: Set up AUR SSH key
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$RUNNER_TEMP/aur_key"
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$RUNNER_TEMP/aur_known_hosts"
+
       - name: Deploy to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
-        with:
-          pkgname: browser-use-cli
-          pkgbuild: ./PKGBUILD
-          assets: |
-            .SRCINFO
-          commit_username: ${{ secrets.AUR_USERNAME }}
-          commit_email: ${{ secrets.AUR_EMAIL }}
-          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          commit_message: "Update to ${{ steps.version.outputs.full }}"
-          ssh_keyscan_types: rsa,ecdsa,ed25519
+        env:
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          PKGVER: ${{ needs.prepare.outputs.pkgver }}
+          PKGREL: ${{ needs.prepare.outputs.pkgrel }}
+        run: |
+          export GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/aur_key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$RUNNER_TEMP/aur_known_hosts' -o StrictHostKeyChecking=yes"
+          git clone ssh://aur@aur.archlinux.org/browser-use-cli.git "$RUNNER_TEMP/aur"
+          cp PKGBUILD .SRCINFO "$RUNNER_TEMP/aur/"
+          cd "$RUNNER_TEMP/aur"
+          git config user.name "$AUR_USERNAME"
+          git config user.email "$AUR_EMAIL"
+          git add PKGBUILD .SRCINFO
+          git diff --cached --quiet || git commit -m "Update to $PKGVER-$PKGREL"
+          git push origin HEAD:master
+
+      - name: Delete AUR SSH key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aur_key"
